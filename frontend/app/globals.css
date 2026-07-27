@@ -1,0 +1,36 @@
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #16181d;
+  --bg-elevated: #1d2027;
+  --text: #e8e6e1;
+  --text-muted: #8b8d94;
+  --border: #2a2d35;
+
+  --status-running: #4c8dff;
+  --status-approval: #e8a33d;
+  --status-completed: #5fad7a;
+  --status-failed: #e05a5a;
+
+  --agent-planner: #a684e8;
+  --agent-research: #4c8dff;
+  --agent-code: #e8a33d;
+  --agent-report: #5fad7a;
+
+  --font-sans: 'Inter', sans-serif;
+  --font-mono: 'JetBrains Mono', monospace;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+}
+
+.font-mono-custom {
+  font-family: var(--font-mono);
+}

@@ -1,0 +1,13 @@
+version: "3.9"
+
+# Postgres is no longer run locally — Supabase provides a managed Postgres
+# instance instead. This compose file only runs Redis, which backs the
+# Celery task queue.
+
+services:
+  redis:
+    image: redis:7
+    container_name: agent_orchestrator_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
