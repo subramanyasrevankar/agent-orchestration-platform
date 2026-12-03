@@ -1,113 +1,86 @@
-# Agent orchestration platform
+# Autonomous Software Incident Investigation & Resolution Platform
 
-A multi-agent system where a user states a goal, a planner agent breaks it
-into subtasks, specialized worker agents execute them, and risky actions
-pause for human approval before running. Built with LangGraph, FastAPI,
-Supabase (Postgres + Auth), and Redis/Celery.
+An upgraded multi-agent **Agent Orchestration Platform** built with **FastAPI**, **LangGraph**, **Celery + Redis**, **Supabase (PostgreSQL + Auth + pgvector)**, **Docker Sandbox**, and **Next.js**.
 
-## Phase 1 setup (Days 1-4)
+Users submit production incidents, upload logs/metrics/DB logs, and optionally connect a read-only GitHub repository. Ten specialized agents investigate in parallel via a dynamic DAG workflow, correlate evidence into ranked root-cause hypotheses, generate minimal unified diffs, validate fixes inside an isolated Docker sandbox, and pause for explicit human approval before finalizing the incident report.
 
-### 1. Create your Supabase project
-1. Go to supabase.com, create a free account, and create a new project.
-2. In the dashboard, go to **Settings > API** and copy:
-   - Project URL -> `SUPABASE_URL`
-   - `anon` public key -> `SUPABASE_ANON_KEY`
-   - `service_role` secret key -> `SUPABASE_SERVICE_ROLE_KEY`
-3. Go to **Settings > Database** and copy the connection pooling string -> `DATABASE_URL`.
+---
 
-### 2. Run the schema
-1. In the Supabase dashboard, open **SQL Editor**.
-2. Paste the contents of `backend/schema.sql` and run it.
-   This creates `profiles`, `tasks`, `agent_logs` tables, indexes, and
-   Row Level Security policies (your RBAC layer), plus a trigger that
-   auto-creates a profile row whenever someone signs up.
+## Architecture Overview
 
-### 3. Enable Google OAuth (optional but planned)
-1. In Supabase dashboard: **Authentication > Providers > Google**.
-2. Toggle it on and paste your Google OAuth Client ID/Secret
-   (create these in Google Cloud Console > APIs & Services > Credentials).
-3. No custom backend OAuth code needed — Supabase handles the exchange.
+1. **Incident Manager Agent** (`backend/app/agents/incident_manager.py`): Extracts symptoms, affected services, and severity, and builds a dependency-aware DAG plan.
+2. **Parallel Investigation Layer** (concurrent `Send` fan-out in `backend/app/agents/dag_engine.py`):
+   - **Log Analysis Agent** (`log_analyzer.py` + `tools/log_parser.py`): Parses JSON/plain-text logs, handles malformed entries without fabricating data, groups errors, and detects spike buckets.
+   - **Metrics Analysis Agent** (`metrics_analyzer.py` + `tools/metrics_stats.py`): Deterministic statistical analysis (mean, stddev, p95, z-score anomalies, baseline-vs-incident deltas).
+   - **Database Investigation Agent** (`db_investigator.py`): Read-only analysis of slow queries, connection pool exhaustion, deadlocks, and timeouts (never executes SQL against production).
+   - **Code Investigation Agent** (`code_investigator.py` + `tools/github_reader.py`): Read-only GitHub API / `code_ref` search returning file paths and line-level evidence.
+3. **Root Cause Analysis Agent** (`rca_agent.py`): Correlates multi-modal findings with deterministic confidence scoring rules (`confirmed` requires `score >= 0.75`, `>= 2` corroborating modalities, and `0` contradictions).
+4. **Fix Generation Agent** (`fix_generator.py`): Produces minimal unified Git diffs and side-effect notes without modifying the original repository.
+5. **Validation Agent** (`validator.py` + `tools/docker_sandbox.py`): Executes validation in a hardened Docker container (`--user 65534:65534`, `--network=none`, `--read-only`, `--cap-drop=ALL`, CPU/memory limits, fail-closed if Docker is unavailable).
+6. **Critic / Quality Evaluator Agent** (`critic.py`): Evaluates evidence sufficiency and validation results with bounded revision retries.
+7. **Human-in-the-Loop Approval** (`human_approval_node` via LangGraph `interrupt()`): Pauses for explicit `approve` / `reject` / `request_revision`.
+8. **Incident Report Agent** (`incident_report.py`): Generates structured and downloadable Markdown/JSON incident reports.
 
-### 4. Local backend setup
-```
+---
+
+## Setup & Running Locally
+
+### 1. Database Migrations (Supabase PostgreSQL + pgvector)
+Run the SQL scripts in order in the Supabase SQL Editor (or via Alembic):
+1. `backend/schema.sql` (existing `profiles`, `tasks`, `agent_logs` + RLS)
+2. `backend/migrations/002_incident_platform.sql` (10 new incident tables + `pgvector` + RLS)
+3. `backend/migrations/003_memory_rpc.sql` (optional `ivfflat` vector index + `match_incident_memories` RPC)
+
+### 2. Backend & Celery Worker
+```bash
 cd backend
 python -m venv venv
-source venv/bin/activate   # on Windows: venv\Scripts\activate
+venv\Scripts\activate        # or: source venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
-# fill in .env with the values from step 1
+cp .env.example .env         # fill in DATABASE_URL, SUPABASE_*, GROQ_API_KEY, etc.
 ```
 
-### 5. Start Redis (for the task queue, added in Phase 3)
-```
+Start Redis:
+```bash
 docker compose up -d
 ```
 
-### 6. Run the API
-```
+Start FastAPI and Celery worker:
+```bash
 uvicorn app.main:app --reload
-```
-- `GET http://localhost:8000/health` -> `{"status": "ok"}`
-- `GET http://localhost:8000/tasks/me` -> requires a valid Supabase JWT
-  in the `Authorization: Bearer <token>` header
-- `GET http://localhost:8000/tasks/admin/all` -> requires role = admin
-
-To get a real JWT for testing, sign up a user via Supabase Auth (from the
-frontend later, or via the Supabase JS client / REST API for now), then
-set that user's `role` to `'admin'` directly in the `profiles` table to
-test the RBAC-protected route.
-
-## What Phase 1 gives you
-- Managed Postgres database with schema + indexes + RLS-based RBAC
-- Auth via Supabase (email/password and Google OAuth, same JWT either way)
-- FastAPI backend that verifies Supabase JWTs and enforces roles
-- A working `/health` check and two example protected endpoints
-
-## Phase 2: the agent system
-
-Additional setup needed:
-1. Get a free Tavily key from tavily.com -> `TAVILY_API_KEY` in `.env`
-2. Get a Gemini key from aistudio.google.com/app/apikey -> `GEMINI_API_KEY`
-3. Make sure `DATABASE_URL` in `.env` is the plain `postgresql://...`
-   connection string (not `+asyncpg`) - the LangGraph checkpointer
-   connects via psycopg directly.
-4. `pip install -r requirements.txt` again to pick up the new packages.
-
-Test each piece independently, in order:
-```
-python test_planner.py    # goal -> structured plan
-python test_research.py   # web search + summarize
-python test_graph.py      # full graph, including the approval pause
+celery -A app.core.celery_app worker --loglevel=info
 ```
 
-`test_graph.py` is the important one - it runs the whole system:
-planner -> routes to the right worker agent for each step -> pauses
-before running any code and asks you to type yes/no -> resumes ->
-produces a final report. The pause/resume is backed by the Postgres
-checkpointer, so the same thread_id could be resumed even after
-restarting the script entirely.
+### 3. Frontend (Next.js)
+```bash
+cd frontend
+cp .env.example .env.local   # fill in NEXT_PUBLIC_API_URL and NEXT_PUBLIC_SUPABASE_*
+npm install
+npm run dev
+```
 
-### What Phase 2 gives you
-- Planner agent (goal -> structured, ordered subtasks)
-- Research agent (Tavily search + Gemini summarization)
-- Code agent (Gemini-generated code, run in an isolated subprocess with
-  a timeout - see the docstring in `code_executor.py` for the honest
-  sandboxing tradeoffs)
-- Report agent (final markdown report from all gathered findings)
-- A LangGraph state graph wiring all of the above together with
-  conditional routing based on the plan
-- A human-in-the-loop approval gate before any code executes
-- Postgres-backed checkpointing, so a task's progress is never lost
+Key UI routes:
+- `/incidents` — Incident Dashboard
+- `/incidents/new` — Create Incident (logs, metrics, DB logs, GitHub repo)
+- `/incidents/[id]` — Live Investigation DAG View & Timeline
+- `/incidents/[id]/rca` — Root Cause Analysis
+- `/incidents/[id]/patch` — Patch Review & Human Approval
+- `/incidents/[id]/report` — Incident Report & Export
+- `/observability` — Observability & Cost Analytics
+- `/dashboard` — Legacy Task Orchestrator (preserved)
 
-## Architecture
-See the project diagrams: user goal -> planner agent -> one of three
-worker agents (research / code / report) -> human approval gate ->
-Postgres checkpointer -> final result. Auth (Supabase, Layer 2) is fully
-decoupled from the agent system (Layer 4) - it only issues the JWT that
-every other layer trusts.
+---
 
-## Roadmap
-- Day 5-8: planner + worker agents (LangGraph)
-- Day 9-10: checkpointing (Supabase Postgres) + human-in-the-loop approval
-- Day 11-15: Celery task queue, security hardening, backup verification
-- Day 16-20: observability, frontend dashboard, deployment
+## Testing & Benchmarking
+
+Run all backend unit tests:
+```bash
+cd backend
+python -m pytest tests/unit/ -v
+```
+
+Run the 7-scenario reproducible incident benchmark:
+```bash
+cd backend
+python -m benchmarks.run_benchmark
+```
